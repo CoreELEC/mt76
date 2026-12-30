@@ -85,6 +85,46 @@ static int mt7921s_parse_intr(struct mt76_dev *dev, struct mt76s_intr *intr)
 	return 0;
 }
 
+static int mt7921s_pre_channel_switch(struct ieee80211_hw *hw,
+				      struct ieee80211_vif *vif,
+				      struct ieee80211_channel_switch *chsw)
+{
+	/* Do not let AP mode reserve a switch that we cannot complete. */
+	if (vif->type != NL80211_IFTYPE_STATION || !vif->cfg.assoc)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+/*
+ * Let mac80211 handle the CSA countdown. Its channel context switch
+ * callback runs in process context with both contexts still valid.
+ * Update the firmware before publishing the new binding to the driver.
+ */
+static int
+mt7921s_switch_vif_chanctx(struct ieee80211_hw *hw,
+			   struct ieee80211_vif_chanctx_switch *vifs,
+			   int n_vifs, enum ieee80211_chanctx_switch_mode mode)
+{
+	struct mt7921_dev *dev = mt7921_hw_dev(hw);
+	struct mt7921_vif *mvif;
+	int ret;
+
+	/* Firmware updates one BSS at a time. Reject non-atomic batches. */
+	if (n_vifs != 1 || vifs->vif->type != NL80211_IFTYPE_STATION)
+		return -EOPNOTSUPP;
+
+	mvif = (struct mt7921_vif *)vifs->vif->drv_priv;
+	mt7921_mutex_acquire(dev);
+	ret = mt76_connac_mcu_uni_set_chctx(mvif->phy->mt76, &mvif->mt76,
+					     vifs->new_ctx);
+	if (!ret)
+		mvif->mt76.ctx = vifs->new_ctx;
+	mt7921_mutex_release(dev);
+
+	return ret;
+}
+
 static int mt7921s_probe(struct sdio_func *func,
 			 const struct sdio_device_id *id)
 {
@@ -148,6 +188,9 @@ static int mt7921s_probe(struct sdio_func *func,
 		ops->unassign_vif_chanctx = NULL;
 		ops->mgd_prepare_tx = NULL;
 		ops->mgd_complete_tx = NULL;
+	} else {
+		ops->pre_channel_switch = mt7921s_pre_channel_switch;
+		ops->switch_vif_chanctx = mt7921s_switch_vif_chanctx;
 	}
 
 	mdev = mt76_alloc_device(&func->dev, sizeof(*dev), ops, &drv_ops);
@@ -198,6 +241,9 @@ static int mt7921s_probe(struct sdio_func *func,
 		goto error;
 
 	sched_set_fifo_low(mdev->sdio.txrx_worker.task);
+
+	if (features & MT7921_FW_CAP_CNM)
+		ieee80211_hw_set(mt76_hw(dev), CHANCTX_STA_CSA);
 
 	ret = mt7921_register_device(dev);
 	if (ret)
